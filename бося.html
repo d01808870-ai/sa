@@ -1,0 +1,1277 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Бося: Шутер — Выбор сложности</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+        body {
+            background: #0d1117;
+            display: flex; align-items: center; justify-content: center;
+            min-height: 100vh;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            overflow: hidden;
+        }
+        canvas {
+            display: block;
+            width: 100%;
+            max-width: 400px;
+            height: auto;
+            border-radius: 24px;
+            box-shadow: 0 20px 40px rgba(0,0,0,0.8);
+            background: #1a1e2c;
+            touch-action: none;
+            cursor: crosshair;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas" width="360" height="640"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const CW = 360, CH = 640;
+
+        // ==== ПРЕСЕТЫ СЛОЖНОСТИ ====
+        const DIFFICULTIES = {
+            easy: {
+                name: 'Лёгкая',
+                color: '#4ecdc4',
+                hp: 3,
+                enemySpeed: 0.7,
+                spawnBase: 45,
+                spawnMin: 22,
+                enemyBulletSpeed: 2.5,
+                enemyShootRate: 1.4, // множитель интервала (больше = реже)
+                bossScore: 100,
+                bossHp: 25,
+                powerupInterval: 280,
+                powerupDuration: 360,
+                doubleSpawnChance: 0.1,
+                playerSpeed: 8,
+                bulletSpeed: 9
+            },
+            medium: {
+                name: 'Средняя',
+                color: '#ff9f43',
+                hp: 2,
+                enemySpeed: 1.0,
+                spawnBase: 32,
+                spawnMin: 14,
+                enemyBulletSpeed: 3.2,
+                enemyShootRate: 1.0,
+                bossScore: 90,
+                bossHp: 35,
+                powerupInterval: 400,
+                powerupDuration: 300,
+                doubleSpawnChance: 0.25,
+                playerSpeed: 7.5,
+                bulletSpeed: 9.5
+            },
+            hard: {
+                name: 'Сложная',
+                color: '#ff4444',
+                hp: 1,
+                enemySpeed: 1.35,
+                spawnBase: 22,
+                spawnMin: 10,
+                enemyBulletSpeed: 4.0,
+                enemyShootRate: 0.7,
+                bossScore: 80,
+                bossHp: 50,
+                powerupInterval: 550,
+                powerupDuration: 240,
+                doubleSpawnChance: 0.4,
+                playerSpeed: 7,
+                bulletSpeed: 10
+            }
+        };
+
+        // ==== ПРОГРЕСС (сохраняется) ====
+        let savedBest = {
+            easy: 0,
+            medium: 0,
+            hard: 0
+        };
+
+        // Загрузка из localStorage
+        try {
+            const saved = localStorage.getItem('bosya_shooter_best');
+            if (saved) {
+                const parsed = JSON.parse(saved);
+                savedBest.easy = parsed.easy || 0;
+                savedBest.medium = parsed.medium || 0;
+                savedBest.hard = parsed.hard || 0;
+            }
+        } catch(e) { console.warn('localStorage недоступен'); }
+
+        function saveBest() {
+            try {
+                localStorage.setItem('bosya_shooter_best', JSON.stringify(savedBest));
+            } catch(e) {}
+        }
+
+        // Проверка разблокировки сложной
+        function isHardUnlocked() {
+            return savedBest.medium >= 1000;
+        }
+
+        // ==== СОСТОЯНИЕ ====
+        let state = 'menu'; // menu, start, play, over
+        let difficulty = 'easy';
+        let score = 0, best = 0, frame = 0;
+        let px = CW/2, py = CH - 100;
+        let tx = px, ty = py;
+        let bullets = [];
+        let enemies = [];
+        let enemyBullets = [];
+        let powerups = [];
+        let particles = [];
+        let stars = [];
+        let fireTimer = 0;
+        let spawnTimer = 0;
+        let powerupTimer = 0;
+
+        // Игрок
+        let hp = 1, maxHp = 1;
+        let weaponLevel = 1;
+        let shield = 0;
+        let rapidFire = 0;
+        let tripleShot = 0;
+
+        // Босс
+        let boss = null;
+        let bossActive = false;
+        let bossDefeated = 0;
+
+        // Меню
+        let menuButtons = [];
+        let selectedDifficulty = null;
+
+        // Звёзды
+        for (let i = 0; i < 60; i++) {
+            stars.push({
+                x: Math.random() * CW,
+                y: Math.random() * CH,
+                s: Math.random() * 1.5 + 0.5,
+                sp: Math.random() * 1.2 + 0.3
+            });
+        }
+
+        // ==== ПОЛУЧЕНИЕ ПРЕСЕТА ====
+        function D() { return DIFFICULTIES[difficulty]; }
+
+        // ==== МЕНЮ: КНОПКИ ====
+        function buildMenuButtons() {
+            const bw = 220, bh = 56;
+            const bx = (CW - bw) / 2;
+            menuButtons = [
+                { id: 'easy', x: bx, y: 260, w: bw, h: bh, label: 'Лёгкая', color: DIFFICULTIES.easy.color, locked: false },
+                { id: 'medium', x: bx, y: 330, w: bw, h: bh, label: 'Средняя', color: DIFFICULTIES.medium.color, locked: false },
+                { id: 'hard', x: bx, y: 400, w: bw, h: bh, label: 'Сложная', color: DIFFICULTIES.hard.color, locked: !isHardUnlocked() }
+            ];
+        }
+        buildMenuButtons();
+
+        // ==== УПРАВЛЕНИЕ ====
+        function setTarget(clientX, clientY) {
+            const r = canvas.getBoundingClientRect();
+            tx = (clientX - r.left) * (CW / r.width);
+            ty = (clientY - r.top) * (CH / r.height);
+            tx = Math.max(20, Math.min(CW - 20, tx));
+            ty = Math.max(60, Math.min(CH - 20, ty));
+        }
+
+        function getCanvasPoint(clientX, clientY) {
+            const r = canvas.getBoundingClientRect();
+            return {
+                x: (clientX - r.left) * (CW / r.width),
+                y: (clientY - r.top) * (CH / r.height)
+            };
+        }
+
+        function onStart() {
+            if (state === 'start' || state === 'over') {
+                startGame();
+            }
+        }
+
+        function startGame() {
+            state = 'play';
+            score = 0; frame = 0;
+            bullets = []; enemies = []; enemyBullets = []; powerups = []; particles = [];
+            px = CW/2; py = CH - 100;
+            tx = px; ty = py;
+            fireTimer = 0; spawnTimer = 0; powerupTimer = 0;
+            hp = D().hp; maxHp = D().hp;
+            weaponLevel = 1;
+            shield = 0; rapidFire = 0; tripleShot = 0;
+            boss = null; bossActive = false; bossDefeated = 0;
+            best = savedBest[difficulty];
+        }
+
+        function goToMenu() {
+            state = 'menu';
+            buildMenuButtons();
+        }
+
+        // ==== ОБРАБОТКА КЛИКОВ ====
+        function handleTap(clientX, clientY) {
+            const p = getCanvasPoint(clientX, clientY);
+
+            if (state === 'menu') {
+                for (const btn of menuButtons) {
+                    if (p.x >= btn.x && p.x <= btn.x + btn.w &&
+                        p.y >= btn.y && p.y <= btn.y + btn.h) {
+                        if (btn.locked) {
+                            // Показываем сообщение
+                            selectedDifficulty = { msg: 'Нужно 1000 очков на Средней!', timer: 120 };
+                            return;
+                        }
+                        difficulty = btn.id;
+                        state = 'start';
+                        best = savedBest[difficulty];
+                        return;
+                    }
+                }
+                return;
+            }
+
+            if (state === 'start') {
+                startGame();
+                return;
+            }
+
+            if (state === 'over') {
+                startGame();
+                return;
+            }
+        }
+
+        canvas.addEventListener('touchstart', e => {
+            e.preventDefault();
+            const t = e.touches[0];
+            if (state === 'play') {
+                setTarget(t.clientX, t.clientY);
+            } else {
+                handleTap(t.clientX, t.clientY);
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('touchmove', e => {
+            e.preventDefault();
+            if (state === 'play') {
+                setTarget(e.touches[0].clientX, e.touches[0].clientY);
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('mousedown', e => {
+            e.preventDefault();
+            if (state === 'play') {
+                setTarget(e.clientX, e.clientY);
+            } else {
+                handleTap(e.clientX, e.clientY);
+            }
+        });
+
+        canvas.addEventListener('mousemove', e => {
+            if (state === 'play') setTarget(e.clientX, e.clientY);
+        });
+
+        // Возврат в меню по клику на кнопку "в меню" на экране game over
+        // (обрабатывается в handleTap)
+
+        // ==== ЧАСТИЦЫ ====
+        function spawnParticles(x, y, color, count, speed, life) {
+            for (let i = 0; i < count; i++) {
+                const a = Math.random() * Math.PI * 2;
+                const sp = Math.random() * speed + 1;
+                particles.push({
+                    x, y,
+                    vx: Math.cos(a) * sp,
+                    vy: Math.sin(a) * sp,
+                    life, maxLife: life,
+                    color,
+                    size: Math.random() * 3 + 1.5
+                });
+            }
+        }
+
+        // ==== ВРАГИ ====
+        function spawnEnemy() {
+            const d = D();
+            const diffScore = Math.min(score / 30, 5);
+            const speedMult = d.enemySpeed;
+            const type = Math.random();
+            let e;
+
+            if (type < 0.45) {
+                e = {
+                    x: Math.random() * (CW - 40) + 20, y: -30,
+                    vx: (Math.random() - 0.5) * (1.2 + diffScore * 0.3) * speedMult,
+                    vy: (2.0 + Math.random() * 1.5 + diffScore * 0.4) * speedMult,
+                    r: 14, hp: 1, maxHp: 1,
+                    color: '#4ecdc4', type: 'normal',
+                    points: 1, shootTimer: 0
+                };
+            } else if (type < 0.65) {
+                e = {
+                    x: Math.random() * (CW - 30) + 15, y: -25,
+                    vx: (Math.random() - 0.5) * (2 + diffScore * 0.3) * speedMult,
+                    vy: (3.2 + Math.random() * 1.5 + diffScore * 0.5) * speedMult,
+                    r: 11, hp: 1, maxHp: 1,
+                    color: '#ff9f43', type: 'fast',
+                    points: 2, shootTimer: 0
+                };
+            } else if (type < 0.82) {
+                e = {
+                    x: Math.random() * (CW - 50) + 25, y: -35,
+                    vx: (Math.random() - 0.5) * (0.8 + diffScore * 0.2) * speedMult,
+                    vy: (1.2 + Math.random() * 0.8 + diffScore * 0.3) * speedMult,
+                    r: 22, hp: 4, maxHp: 4,
+                    color: '#ff6b6b', type: 'tank',
+                    points: 5, shootTimer: 30
+                };
+            } else if (type < 0.93) {
+                e = {
+                    x: Math.random() * (CW - 40) + 20, y: -30,
+                    vx: (Math.random() - 0.5) * (1.2 + diffScore * 0.3) * speedMult,
+                    vy: (1.5 + Math.random() * 0.8 + diffScore * 0.3) * speedMult,
+                    r: 16, hp: 2, maxHp: 2,
+                    color: '#a55eea', type: 'shooter',
+                    points: 3, shootTimer: 25
+                };
+            } else {
+                e = {
+                    x: Math.random() * (CW - 60) + 30, y: -35,
+                    vx: (Math.random() - 0.5) * 2 * speedMult,
+                    vy: (1.8 + Math.random() * 1.0 + diffScore * 0.3) * speedMult,
+                    r: 18, hp: 3, maxHp: 3,
+                    color: '#ee5a24', type: 'elite',
+                    points: 7, shootTimer: 20,
+                    zigzag: Math.random() * Math.PI * 2
+                };
+            }
+            enemies.push(e);
+        }
+
+        // ==== БОСС ====
+        function spawnBoss() {
+            const d = D();
+            const hpScale = d.bossHp + bossDefeated * 15;
+            boss = {
+                x: CW/2, y: -80,
+                vx: 1.5 * d.enemySpeed, vy: 0,
+                r: 45, hp: hpScale, maxHp: hpScale,
+                phase: 0, moveTimer: 0,
+                shootTimer: 0, shootPattern: 0,
+                entering: true,
+                rage: false
+            };
+            bossActive = true;
+        }
+
+        // ==== БОНУСЫ ====
+        function spawnPowerup() {
+            const types = ['hp', 'weapon', 'shield', 'rapid', 'triple'];
+            const t = types[Math.floor(Math.random() * types.length)];
+            powerups.push({
+                x: Math.random() * (CW - 40) + 20,
+                y: -30,
+                vy: 1.8,
+                r: 14,
+                type: t,
+                bob: 0
+            });
+        }
+
+        // ==== ОБНОВЛЕНИЕ ====
+        function update() {
+            frame++;
+
+            for (const s of stars) {
+                s.y += s.sp;
+                if (s.y > CH) { s.y = 0; s.x = Math.random() * CW; }
+            }
+
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.x += p.vx; p.y += p.vy;
+                p.vy += 0.05;
+                p.vx *= 0.98;
+                p.life--;
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+
+            // Таймер сообщения
+            if (selectedDifficulty && selectedDifficulty.timer > 0) {
+                selectedDifficulty.timer--;
+                if (selectedDifficulty.timer <= 0) selectedDifficulty = null;
+            }
+
+            if (state !== 'play') return;
+
+            const d = D();
+
+            if (shield > 0) shield--;
+            if (rapidFire > 0) rapidFire--;
+            if (tripleShot > 0) tripleShot--;
+
+            // Движение игрока
+            const dx = tx - px, dy = ty - py;
+            const dist = Math.hypot(dx, dy);
+            if (dist > 1) {
+                const sp = Math.min(dist, d.playerSpeed);
+                px += (dx / dist) * sp;
+                py += (dy / dist) * sp;
+            }
+
+            // Стрельба
+            fireTimer--;
+            if (fireTimer <= 0) {
+                const fireDelay = rapidFire > 0 ? 5 : 9;
+                if (tripleShot > 0) {
+                    bullets.push({ x: px - 12, y: py - 18, vy: -d.bulletSpeed, vx: -2.5 });
+                    bullets.push({ x: px, y: py - 18, vy: -d.bulletSpeed, vx: 0 });
+                    bullets.push({ x: px + 12, y: py - 18, vy: -d.bulletSpeed, vx: 2.5 });
+                } else if (weaponLevel >= 3) {
+                    bullets.push({ x: px - 8, y: py - 18, vy: -d.bulletSpeed, vx: -1.2 });
+                    bullets.push({ x: px + 8, y: py - 18, vy: -d.bulletSpeed, vx: 1.2 });
+                } else if (weaponLevel >= 2) {
+                    bullets.push({ x: px - 10, y: py - 18, vy: -d.bulletSpeed, vx: 0 });
+                    bullets.push({ x: px + 10, y: py - 18, vy: -d.bulletSpeed, vx: 0 });
+                } else {
+                    bullets.push({ x: px, y: py - 18, vy: -d.bulletSpeed, vx: 0 });
+                }
+                fireTimer = fireDelay;
+            }
+
+            // Пули игрока
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                const b = bullets[i];
+                b.x += b.vx || 0;
+                b.y += b.vy;
+                if (b.y < -10 || b.x < -10 || b.x > CW + 10) bullets.splice(i, 1);
+            }
+
+            // Враги
+            for (let i = enemies.length - 1; i >= 0; i--) {
+                const e = enemies[i];
+
+                if (e.type === 'elite') {
+                    e.zigzag += 0.08;
+                    e.x += e.vx + Math.sin(e.zigzag) * 2;
+                } else {
+                    e.x += e.vx;
+                }
+                e.y += e.vy;
+
+                if (e.x < e.r || e.x > CW - e.r) e.vx *= -1;
+
+                if (e.type === 'shooter' || e.type === 'tank' || e.type === 'elite') {
+                    e.shootTimer--;
+                    if (e.shootTimer <= 0) {
+                        const bulletSpeed = d.enemyBulletSpeed;
+                        if (e.type === 'elite') {
+                            for (let k = -1; k <= 1; k++) {
+                                enemyBullets.push({
+                                    x: e.x, y: e.y + e.r,
+                                    vx: (px - e.x) * 0.025 + k * 1.2,
+                                    vy: bulletSpeed
+                                });
+                            }
+                        } else {
+                            enemyBullets.push({
+                                x: e.x, y: e.y + e.r,
+                                vx: (px - e.x) * 0.025,
+                                vy: bulletSpeed
+                            });
+                        }
+                        const baseRate = e.type === 'tank' ? 50 : (e.type === 'elite' ? 40 : 45);
+                        e.shootTimer = Math.floor(baseRate * d.enemyShootRate);
+                    }
+                }
+
+                if (e.y > CH + 40) { enemies.splice(i, 1); continue; }
+
+                if (Math.hypot(px - e.x, py - e.y) < 22 + e.r) {
+                    if (shield > 0) {
+                        shield = 0;
+                        spawnParticles(e.x, e.y, '#4ecdc4', 15, 4, 25);
+                        enemies.splice(i, 1);
+                        continue;
+                    }
+                    hp--;
+                    spawnParticles(px, py, '#ff6b6b', 20, 5, 30);
+                    if (hp <= 0) {
+                        gameOver();
+                        return;
+                    }
+                    enemies.splice(i, 1);
+                    continue;
+                }
+
+                for (let j = bullets.length - 1; j >= 0; j--) {
+                    const b = bullets[j];
+                    if (Math.hypot(b.x - e.x, b.y - e.y) < e.r + 4) {
+                        bullets.splice(j, 1);
+                        e.hp--;
+                        spawnParticles(b.x, b.y, '#ffd966', 3, 2, 12);
+                        if (e.hp <= 0) {
+                            score += e.points;
+                            spawnParticles(e.x, e.y, e.color, 15, 4, 25);
+                            enemies.splice(i, 1);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Пули врагов
+            for (let i = enemyBullets.length - 1; i >= 0; i--) {
+                const b = enemyBullets[i];
+                b.x += b.vx;
+                b.y += b.vy;
+                if (b.y > CH + 10 || b.x < -10 || b.x > CW + 10) { enemyBullets.splice(i, 1); continue; }
+                if (Math.hypot(px - b.x, py - b.y) < 22 + 4) {
+                    enemyBullets.splice(i, 1);
+                    if (shield > 0) { shield = 0; continue; }
+                    hp--;
+                    spawnParticles(px, py, '#ff6b6b', 10, 4, 20);
+                    if (hp <= 0) { gameOver(); return; }
+                }
+            }
+
+            // Спавн врагов
+            if (!bossActive) {
+                spawnTimer--;
+                if (spawnTimer <= 0) {
+                    spawnEnemy();
+                    const base = Math.max(d.spawnMin, d.spawnBase - Math.floor(score / 5));
+                    spawnTimer = base;
+                    if (score > 20 && Math.random() < d.doubleSpawnChance) spawnEnemy();
+                }
+            }
+
+            // Бонусы
+            powerupTimer--;
+            if (powerupTimer <= 0) {
+                spawnPowerup();
+                powerupTimer = d.powerupInterval + Math.random() * 200;
+            }
+
+            for (let i = powerups.length - 1; i >= 0; i--) {
+                const p = powerups[i];
+                p.y += p.vy;
+                p.bob += 0.1;
+                if (p.y > CH + 30) { powerups.splice(i, 1); continue; }
+                if (Math.hypot(px - p.x, py - p.y) < 22 + p.r) {
+                    if (p.type === 'hp') {
+                        hp = Math.min(hp + 1, maxHp);
+                    } else if (p.type === 'weapon') {
+                        weaponLevel = Math.min(weaponLevel + 1, 3);
+                    } else if (p.type === 'shield') {
+                        shield = d.powerupDuration;
+                    } else if (p.type === 'rapid') {
+                        rapidFire = d.powerupDuration;
+                    } else if (p.type === 'triple') {
+                        tripleShot = d.powerupDuration;
+                    }
+                    spawnParticles(p.x, p.y, '#ffd966', 12, 3, 20);
+                    powerups.splice(i, 1);
+                }
+            }
+
+            // Босс
+            if (!bossActive && score >= d.bossScore && score % d.bossScore === 0 && score !== bossDefeated * d.bossScore) {
+                if (!boss) spawnBoss();
+            }
+
+            if (boss) updateBoss();
+        }
+
+        function gameOver() {
+            state = 'over';
+            if (score > savedBest[difficulty]) {
+                savedBest[difficulty] = score;
+                saveBest();
+            }
+            best = savedBest[difficulty];
+            // Разблокировка сложной
+            if (difficulty === 'medium' && score >= 1000 && !isHardUnlocked()) {
+                // Уже сохранено, разблокировка автоматическая
+            }
+            buildMenuButtons();
+        }
+
+        function updateBoss() {
+            boss.moveTimer++;
+            boss.shootTimer++;
+
+            const d = D();
+
+            if (boss.entering) {
+                boss.y += 2.0;
+                if (boss.y >= 80) {
+                    boss.entering = false;
+                    boss.y = 80;
+                }
+                return;
+            }
+
+            if (boss.hp < boss.maxHp * 0.4) boss.rage = true;
+
+            boss.x += boss.vx * (boss.rage ? 1.6 : 1);
+            if (boss.x < 60 || boss.x > CW - 60) boss.vx *= -1;
+
+            const shootInterval = boss.rage ? 20 : 30;
+            if (boss.shootTimer > shootInterval) {
+                boss.shootTimer = 0;
+                boss.shootPattern = (boss.shootPattern + 1) % 4;
+                const bs = d.enemyBulletSpeed;
+
+                if (boss.shootPattern === 0) {
+                    for (let a = -0.9; a <= 0.9; a += 0.25) {
+                        enemyBullets.push({
+                            x: boss.x, y: boss.y + 20,
+                            vx: Math.sin(a) * (bs * 1.1),
+                            vy: Math.cos(a) * (bs * 1.1)
+                        });
+                    }
+                } else if (boss.shootPattern === 1) {
+                    for (let k = -2; k <= 2; k++) {
+                        enemyBullets.push({
+                            x: boss.x + k * 18, y: boss.y + 20,
+                            vx: 0, vy: bs * 1.4
+                        });
+                    }
+                } else if (boss.shootPattern === 2) {
+                    const dx = px - boss.x, dy = py - boss.y;
+                    const dist = Math.hypot(dx, dy) || 1;
+                    for (let k = -1; k <= 1; k++) {
+                        enemyBullets.push({
+                            x: boss.x, y: boss.y + 20,
+                            vx: (dx / dist) * (bs * 1.2) + k * 0.8,
+                            vy: (dy / dist) * (bs * 1.2)
+                        });
+                    }
+                } else {
+                    const count = boss.rage ? 12 : 8;
+                    for (let k = 0; k < count; k++) {
+                        const angle = (k / count) * Math.PI * 2;
+                        enemyBullets.push({
+                            x: boss.x, y: boss.y,
+                            vx: Math.cos(angle) * (bs * 0.9),
+                            vy: Math.sin(angle) * (bs * 0.9)
+                        });
+                    }
+                }
+            }
+
+            for (let j = bullets.length - 1; j >= 0; j--) {
+                const b = bullets[j];
+                if (Math.hypot(b.x - boss.x, b.y - boss.y) < boss.r + 4) {
+                    bullets.splice(j, 1);
+                    boss.hp--;
+                    spawnParticles(b.x, b.y, '#ffd966', 4, 3, 15);
+                    if (boss.hp <= 0) {
+                        score += d.bossScore;
+                        bossDefeated++;
+                        spawnParticles(boss.x, boss.y, '#ffd966', 80, 10, 60);
+                        spawnParticles(boss.x, boss.y, '#ff6b6b', 50, 8, 50);
+                        boss = null;
+                        bossActive = false;
+                        powerups.push({ x: CW/2 - 30, y: 120, vy: 1, r: 14, type: 'weapon', bob: 0 });
+                        powerups.push({ x: CW/2 + 30, y: 120, vy: 1, r: 14, type: 'shield', bob: 0 });
+                    }
+                }
+            }
+
+            if (boss && Math.hypot(px - boss.x, py - boss.y) < 22 + boss.r) {
+                if (shield > 0) { shield = 0; }
+                else {
+                    hp--;
+                    if (hp <= 0) { gameOver(); }
+                }
+            }
+        }
+
+        // ==== ОТРИСОВКА ====
+        function drawCat(x, y) {
+            ctx.save();
+            ctx.translate(x, y);
+
+            if (shield > 0) {
+                ctx.beginPath();
+                ctx.arc(0, 0, 30, 0, Math.PI * 2);
+                ctx.strokeStyle = `rgba(78,205,196,${0.5 + Math.sin(frame * 0.2) * 0.3})`;
+                ctx.lineWidth = 3;
+                ctx.stroke();
+            }
+
+            ctx.shadowColor = 'rgba(255,215,100,0.6)';
+            ctx.shadowBlur = 18;
+
+            ctx.beginPath();
+            ctx.arc(0, 0, 22, 0, Math.PI * 2);
+            ctx.fillStyle = '#7a8b9b';
+            ctx.fill();
+            ctx.strokeStyle = '#5a6a7a';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(-2, 5, 12, 0, Math.PI * 2);
+            ctx.fillStyle = '#b0c0d0';
+            ctx.fill();
+
+            ctx.fillStyle = '#7a8b9b';
+            ctx.beginPath();
+            ctx.moveTo(-15, -15); ctx.lineTo(-20, -28); ctx.lineTo(-7, -21);
+            ctx.closePath(); ctx.fill(); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(15, -15); ctx.lineTo(20, -28); ctx.lineTo(7, -21);
+            ctx.closePath(); ctx.fill(); ctx.stroke();
+
+            ctx.fillStyle = '#e8a0a8';
+            ctx.beginPath();
+            ctx.moveTo(-14, -17); ctx.lineTo(-17, -25); ctx.lineTo(-9, -20);
+            ctx.closePath(); ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(14, -17); ctx.lineTo(17, -25); ctx.lineTo(9, -20);
+            ctx.closePath(); ctx.fill();
+
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = '#f5e56b';
+            ctx.beginPath(); ctx.ellipse(-7, -4, 5, 6, 0, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.ellipse(7, -4, 5, 6, 0, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#1a1a1a';
+            ctx.beginPath(); ctx.ellipse(-7, -4, 3, 4.5, 0, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.ellipse(7, -4, 3, 4.5, 0, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = 'white';
+            ctx.beginPath(); ctx.arc(-8.5, -6, 1.5, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(5.5, -6, 1.5, 0, Math.PI*2); ctx.fill();
+
+            ctx.fillStyle = '#e8889a';
+            ctx.beginPath();
+            ctx.moveTo(0, 3); ctx.lineTo(3, 7); ctx.lineTo(-3, 7);
+            ctx.closePath(); ctx.fill();
+
+            ctx.strokeStyle = '#4a4a4a';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(-3, 8);
+            ctx.quadraticCurveTo(0, 12, 3, 8);
+            ctx.stroke();
+
+            ctx.strokeStyle = '#fff';
+            ctx.beginPath();
+            ctx.moveTo(-5, 5); ctx.lineTo(-18, 3); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(-5, 8); ctx.lineTo(-18, 10); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(5, 5); ctx.lineTo(18, 3); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(5, 8); ctx.lineTo(18, 10); ctx.stroke();
+
+            ctx.fillStyle = '#3a4a5a';
+            ctx.fillRect(-12, 16, 24, 8);
+            ctx.fillStyle = '#5a6a7a';
+            ctx.fillRect(-8, 14, 16, 5);
+            ctx.fillStyle = '#ffd966';
+            ctx.beginPath();
+            ctx.arc(0, 10, 4, 0, Math.PI*2);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+            ctx.restore();
+        }
+
+        function drawEnemy(e) {
+            ctx.save();
+            ctx.translate(e.x, e.y);
+            ctx.shadowColor = e.color;
+            ctx.shadowBlur = 10;
+
+            ctx.beginPath();
+            ctx.ellipse(0, 0, e.r, e.r * 0.85, 0, 0, Math.PI * 2);
+            ctx.fillStyle = e.color;
+            ctx.fill();
+            ctx.strokeStyle = '#222';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(-e.r * 0.5, -e.r * 0.7, 5, 0, Math.PI * 2);
+            ctx.fillStyle = e.color;
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(e.r * 0.5, -e.r * 0.7, 5, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = '#ffee66';
+            ctx.beginPath(); ctx.arc(-4, -2, 3, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(4, -2, 3, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#000';
+            ctx.beginPath(); ctx.arc(-4, -2, 1.5, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(4, -2, 1.5, 0, Math.PI*2); ctx.fill();
+
+            if (e.maxHp > 1) {
+                ctx.shadowBlur = 0;
+                ctx.fillStyle = '#333';
+                ctx.fillRect(-e.r, -e.r - 10, e.r * 2, 4);
+                ctx.fillStyle = '#ff4444';
+                ctx.fillRect(-e.r, -e.r - 10, e.r * 2 * (e.hp / e.maxHp), 4);
+            }
+
+            ctx.shadowBlur = 0;
+            ctx.restore();
+        }
+
+        function drawBoss() {
+            if (!boss) return;
+            ctx.save();
+            ctx.translate(boss.x, boss.y);
+
+            ctx.shadowColor = boss.rage ? 'rgba(255,0,0,0.9)' : 'rgba(255,100,100,0.6)';
+            ctx.shadowBlur = boss.rage ? 40 : 30;
+
+            ctx.beginPath();
+            ctx.ellipse(0, 0, boss.r, boss.r * 0.85, 0, 0, Math.PI * 2);
+            ctx.fillStyle = boss.rage ? '#cc2222' : '#8b4a4a';
+            ctx.fill();
+            ctx.strokeStyle = '#5a2a2a';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(-boss.r * 0.6, -boss.r * 0.7, 14, 0, Math.PI * 2);
+            ctx.fillStyle = boss.rage ? '#dd4444' : '#a05a5a';
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(boss.r * 0.6, -boss.r * 0.7, 14, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = boss.rage ? '#ffff00' : '#ff2222';
+            ctx.beginPath(); ctx.arc(-14, -6, 9, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(14, -6, 9, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#000';
+            ctx.beginPath(); ctx.arc(-14, -6, 4, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(14, -6, 4, 0, Math.PI*2); ctx.fill();
+
+            ctx.fillStyle = '#fff';
+            for (let i = -2; i <= 2; i++) {
+                ctx.beginPath();
+                ctx.moveTo(i * 8, 12);
+                ctx.lineTo(i * 8 + 4, 22);
+                ctx.lineTo(i * 8 + 8, 12);
+                ctx.closePath();
+                ctx.fill();
+            }
+
+            ctx.fillStyle = '#ff8888';
+            ctx.beginPath();
+            ctx.arc(0, 5, 6, 0, Math.PI*2);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = '#333';
+            ctx.fillRect(-boss.r, -boss.r - 20, boss.r * 2, 8);
+            ctx.fillStyle = boss.rage ? '#ffff00' : '#ff4444';
+            ctx.fillRect(-boss.r, -boss.r - 20, boss.r * 2 * (boss.hp / boss.maxHp), 8);
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(-boss.r, -boss.r - 20, boss.r * 2, 8);
+
+            ctx.restore();
+        }
+
+        function drawPowerup(p) {
+            ctx.save();
+            ctx.translate(p.x, p.y + Math.sin(p.bob) * 3);
+
+            const colors = {
+                hp: '#ff6b6b', weapon: '#ffd966', shield: '#4ecdc4',
+                rapid: '#ff9f43', triple: '#a55eea'
+            };
+            const icons = {
+                hp: '❤', weapon: '⭐', shield: '🛡', rapid: '⚡', triple: '🔱'
+            };
+
+            ctx.shadowColor = colors[p.type];
+            ctx.shadowBlur = 15;
+
+            ctx.beginPath();
+            ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+            ctx.fillStyle = colors[p.type];
+            ctx.fill();
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(icons[p.type], 0, 1);
+
+            ctx.restore();
+        }
+
+        function draw() {
+            // Фон
+            const g = ctx.createLinearGradient(0, 0, 0, CH);
+            g.addColorStop(0, '#0a0e1a');
+            g.addColorStop(1, '#1a2844');
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, CW, CH);
+
+            ctx.fillStyle = 'rgba(200,220,255,0.7)';
+            for (const s of stars) {
+                ctx.beginPath();
+                ctx.arc(s.x, s.y, s.s, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            for (const p of particles) {
+                const a = p.life / p.maxLife;
+                ctx.globalAlpha = a;
+                ctx.fillStyle = p.color;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, p.size * a, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.globalAlpha = 1;
+
+            for (const p of powerups) drawPowerup(p);
+
+            ctx.fillStyle = '#ffd966';
+            ctx.shadowColor = '#ffaa00';
+            ctx.shadowBlur = 10;
+            for (const b of bullets) {
+                ctx.beginPath();
+                ctx.arc(b.x, b.y, 4, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            ctx.fillStyle = '#ff4444';
+            ctx.shadowColor = '#ff0000';
+            for (const b of enemyBullets) {
+                ctx.beginPath();
+                ctx.arc(b.x, b.y, 5, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.shadowBlur = 0;
+
+            for (const e of enemies) drawEnemy(e);
+            drawBoss();
+            drawCat(px, py);
+
+            // ==== UI ====
+            if (state === 'play' || state === 'over') {
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'alphabetic';
+
+                ctx.font = 'bold 26px sans-serif';
+                ctx.fillStyle = '#ffd966';
+                ctx.shadowColor = 'rgba(255,215,100,0.5)';
+                ctx.shadowBlur = 8;
+                ctx.fillText(score, CW / 2, 40);
+                ctx.shadowBlur = 0;
+
+                ctx.textAlign = 'left';
+                ctx.font = '16px sans-serif';
+                for (let i = 0; i < maxHp; i++) {
+                    ctx.fillStyle = i < hp ? '#ff6b6b' : '#333';
+                    ctx.fillText('❤', 15 + i * 22, 40);
+                }
+
+                ctx.textAlign = 'right';
+                ctx.fillStyle = '#ffd966';
+                ctx.font = 'bold 14px sans-serif';
+                ctx.fillText('⭐'.repeat(weaponLevel), CW - 15, 40);
+
+                ctx.textAlign = 'left';
+                ctx.font = '12px sans-serif';
+                let yPos = 65;
+                if (shield > 0) { ctx.fillStyle = '#4ecdc4'; ctx.fillText('🛡 ' + Math.ceil(shield / 60) + 'с', 15, yPos); yPos += 18; }
+                if (rapidFire > 0) { ctx.fillStyle = '#ff9f43'; ctx.fillText('⚡ ' + Math.ceil(rapidFire / 60) + 'с', 15, yPos); yPos += 18; }
+                if (tripleShot > 0) { ctx.fillStyle = '#a55eea'; ctx.fillText('🔱 ' + Math.ceil(tripleShot / 60) + 'с', 15, yPos); }
+
+                ctx.textAlign = 'center';
+                ctx.fillStyle = DIFFICULTIES[difficulty].color;
+                ctx.font = 'bold 12px sans-serif';
+                ctx.fillText(DIFFICULTIES[difficulty].name.toUpperCase(), CW / 2, 62);
+
+                ctx.fillStyle = '#aaa';
+                ctx.fillText('Рекорд: ' + best, CW / 2, 78);
+            }
+
+            // ==== МЕНЮ ====
+            if (state === 'menu') {
+                drawMenu();
+            }
+
+            // ==== СТАРТ ЭКРАН ====
+            if (state === 'start') {
+                ctx.fillStyle = 'rgba(0,0,0,0.75)';
+                ctx.fillRect(0, 0, CW, CH);
+                ctx.textAlign = 'center';
+
+                const d = DIFFICULTIES[difficulty];
+                ctx.fillStyle = d.color;
+                ctx.font = 'bold 28px sans-serif';
+                ctx.fillText('Сложность:', CW / 2, CH / 2 - 120);
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 36px sans-serif';
+                ctx.fillText(d.name, CW / 2, CH / 2 - 70);
+
+                ctx.font = '14px sans-serif';
+                ctx.fillStyle = '#ccc';
+                const lines = [
+                    '❤ Здоровье: ' + d.hp,
+                    '⚔ Скорость врагов: ' + Math.round(d.enemySpeed * 100) + '%',
+                    '💥 Скорострельность врагов: ' + Math.round(100 / d.enemyShootRate) + '%',
+                    '🎁 Бонусы: ' + (d.powerupInterval < 350 ? 'часто' : d.powerupInterval < 450 ? 'средне' : 'редко')
+                ];
+                lines.forEach((line, i) => {
+                    ctx.fillText(line, CW / 2, CH / 2 - 20 + i * 24);
+                });
+
+                const bl = Math.sin(frame * 0.1) * 0.5 + 0.5;
+                ctx.globalAlpha = 0.5 + bl * 0.5;
+                ctx.fillStyle = d.color;
+                ctx.font = 'bold 20px sans-serif';
+                ctx.fillText('Нажми, чтобы играть', CW / 2, CH / 2 + 140);
+                ctx.globalAlpha = 1;
+
+                // Кнопка назад
+                ctx.fillStyle = 'rgba(255,255,255,0.1)';
+                ctx.fillRect(CW/2 - 80, CH - 70, 160, 40);
+                ctx.fillStyle = '#fff';
+                ctx.font = '16px sans-serif';
+                ctx.fillText('← В меню', CW / 2, CH - 44);
+            }
+
+            // ==== GAME OVER ====
+            if (state === 'over') {
+                ctx.fillStyle = 'rgba(0,0,0,0.8)';
+                ctx.fillRect(0, 0, CW, CH);
+                ctx.textAlign = 'center';
+                ctx.fillStyle = '#ff4444';
+                ctx.font = 'bold 28px sans-serif';
+                ctx.fillText('Бося погиб', CW / 2, CH / 2 - 110);
+
+                const d = DIFFICULTIES[difficulty];
+                ctx.fillStyle = d.color;
+                ctx.font = 'bold 16px sans-serif';
+                ctx.fillText(d.name.toUpperCase(), CW / 2, CH / 2 - 80);
+
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 24px sans-serif';
+                ctx.fillText('Счёт: ' + score, CW / 2, CH / 2 - 40);
+
+                if (score >= best && score > 0) {
+                    ctx.fillStyle = '#ffd966';
+                    ctx.font = 'bold 18px sans-serif';
+                    ctx.fillText('🏆 Новый рекорд!', CW / 2, CH / 2);
+                } else {
+                    ctx.fillStyle = '#aaa';
+                    ctx.font = '16px sans-serif';
+                    ctx.fillText('Рекорд: ' + best, CW / 2, CH / 2);
+                }
+
+                // Инфо о разблокировке
+                if (difficulty === 'medium' && score >= 1000) {
+                    ctx.fillStyle = '#4ecdc4';
+                    ctx.font = 'bold 16px sans-serif';
+                    ctx.fillText('🔓 Сложная сложность открыта!', CW / 2, CH / 2 + 40);
+                } else if (difficulty === 'medium') {
+                    const need = 1000 - score;
+                    ctx.fillStyle = '#888';
+                    ctx.font = '13px sans-serif';
+                    ctx.fillText('До Сложной: ' + need + ' очков', CW / 2, CH / 2 + 40);
+                }
+
+                // Кнопки
+                ctx.fillStyle = '#ff4444';
+                ctx.fillRect(CW/2 - 100, CH / 2 + 80, 200, 50);
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 18px sans-serif';
+                ctx.fillText('Играть снова', CW / 2, CH / 2 + 112);
+
+                ctx.fillStyle = 'rgba(255,255,255,0.15)';
+                ctx.fillRect(CW/2 - 100, CH / 2 + 145, 200, 45);
+                ctx.fillStyle = '#fff';
+                ctx.font = '16px sans-serif';
+                ctx.fillText('← В меню', CW / 2, CH / 2 + 174);
+            }
+
+            // Сообщение о блокировке
+            if (selectedDifficulty && selectedDifficulty.timer > 0) {
+                const alpha = Math.min(selectedDifficulty.timer / 30, 1);
+                ctx.globalAlpha = alpha;
+                ctx.fillStyle = 'rgba(0,0,0,0.85)';
+                ctx.fillRect(CW/2 - 140, CH/2 + 20, 280, 50);
+                ctx.strokeStyle = '#ff4444';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(CW/2 - 140, CH/2 + 20, 280, 50);
+                ctx.fillStyle = '#ff4444';
+                ctx.font = 'bold 14px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText(selectedDifficulty.msg, CW / 2, CH / 2 + 50);
+                ctx.globalAlpha = 1;
+            }
+        }
+
+        function drawMenu() {
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'alphabetic';
+
+            // Заголовок
+            ctx.fillStyle = '#ffd966';
+            ctx.shadowColor = 'rgba(255,215,100,0.6)';
+            ctx.shadowBlur = 20;
+            ctx.font = 'bold 38px sans-serif';
+            ctx.fillText('🚀 Бося', CW / 2, 110);
+
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 16px sans-serif';
+            ctx.fillText('Космический шутер', CW / 2, 145);
+            ctx.shadowBlur = 0;
+
+            // Подзаголовок
+            ctx.fillStyle = '#aaa';
+            ctx.font = '14px sans-serif';
+            ctx.fillText('Выбери сложность', CW / 2, 200);
+
+            // Кнопки
+            for (const btn of menuButtons) {
+                const isHovered = false;
+
+                // Фон кнопки
+                if (btn.locked) {
+                    ctx.fillStyle = 'rgba(60,60,60,0.8)';
+                } else {
+                    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+                }
+                ctx.fillRect(btn.x, btn.y, btn.w, btn.h);
+
+                // Рамка
+                ctx.strokeStyle = btn.locked ? '#555' : btn.color;
+                ctx.lineWidth = 2;
+                ctx.strokeRect(btn.x, btn.y, btn.w, btn.h);
+
+                // Свечение для открытых
+                if (!btn.locked) {
+                    ctx.shadowColor = btn.color;
+                    ctx.shadowBlur = 15;
+                    ctx.strokeStyle = btn.color;
+                    ctx.strokeRect(btn.x, btn.y, btn.w, btn.h);
+                    ctx.shadowBlur = 0;
+                }
+
+                // Текст
+                ctx.fillStyle = btn.locked ? '#666' : '#fff';
+                ctx.font = 'bold 22px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(btn.label, btn.x + btn.w / 2, btn.y + btn.h / 2 - 6);
+
+                // Рекорд
+                const dBest = savedBest[btn.id] || 0;
+                if (btn.id === 'hard' && btn.locked) {
+                    ctx.fillStyle = '#ff4444';
+                    ctx.font = 'bold 11px sans-serif';
+                    ctx.fillText('🔒 Нужно 1000 на Средней', btn.x + btn.w / 2, btn.y + btn.h / 2 + 16);
+                } else {
+                    ctx.fillStyle = '#888';
+                    ctx.font = '11px sans-serif';
+                    ctx.fillText('Рекорд: ' + dBest, btn.x + btn.w / 2, btn.y + btn.h / 2 + 16);
+                }
+
+                // Замок
+                if (btn.locked) {
+                    ctx.font = '20px sans-serif';
+                    ctx.fillStyle = '#666';
+                    ctx.fillText('🔒', btn.x + btn.w - 25, btn.y + btn.h / 2 - 6);
+                }
+            }
+
+            // Подсказка
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'alphabetic';
+            ctx.fillStyle = '#555';
+            ctx.font = '12px sans-serif';
+            ctx.fillText('Управление: веди пальцем, стрельба авто', CW / 2, CH - 40);
+
+            // Проверка разблокировки
+            if (!isHardUnlocked() && savedBest.medium > 0) {
+                ctx.fillStyle = '#888';
+                ctx.font = '12px sans-serif';
+                ctx.fillText('Средняя: ' + savedBest.medium + ' / 1000 до разблокировки', CW / 2, CH - 20);
+            }
+        }
+
+        function loop() {
+            update();
+            draw();
+            requestAnimationFrame(loop);
+        }
+
+        loop();
+    </script>
+</body>
+</html>
+function handleTap(clientX, clientY) {
+    const p = getCanvasPoint(clientX, clientY);
+
+    if (state === 'menu') {
+        for (const btn of menuButtons) {
+            if (p.x >= btn.x && p.x <= btn.x + btn.w &&
+                p.y >= btn.y && p.y <= btn.y + btn.h) {
+                if (btn.locked) {
+                    selectedDifficulty = { msg: 'Нужно 1000 очков на Средней!', timer: 120 };
+                    return;
+                }
+                difficulty = btn.id;
+                state = 'start';
+                best = savedBest[difficulty];
+                return;
+            }
+        }
+        return;
+    }
+
+    if (state === 'start') {
+        // Кнопка "В меню" (внизу экрана)
+        if (p.y >= CH - 70 && p.y <= CH - 30 &&
+            p.x >= CW/2 - 80 && p.x <= CW/2 + 80) {
+            goToMenu();
+            return;
+        }
+        // Иначе — старт игры
+        startGame();
+        return;
+    }
+
+    if (state === 'over') {
+        // Кнопка "Играть снова"
+        if (p.y >= CH/2 + 80 && p.y <= CH/2 + 130 &&
+            p.x >= CW/2 - 100 && p.x <= CW/2 + 100) {
+            startGame();
+            return;
+        }
+        // Кнопка "В меню"
+        if (p.y >= CH/2 + 145 && p.y <= CH/2 + 190 &&
+            p.x >= CW/2 - 100 && p.x <= CW/2 + 100) {
+            goToMenu();
+            return;
+        }
+        return;
+    }
+}
